@@ -2,14 +2,18 @@ name: Sync Sentences from sentences-bundle
 
 on:
   schedule:
-    # 每天 03:00 UTC 运行
+    # 每天 03:00 UTC（北京时间 11:00）运行
     - cron: '0 3 * * *'
   workflow_dispatch: # 允许手动触发
+
+# 原 workflow 缺少写权限，git push 会以 exit code 128 失败。
+# 推送提交必须显式声明 contents: write。
+permissions:
+  contents: write
 
 jobs:
   sync-sentences:
     runs-on: ubuntu-latest
-    
     steps:
     - name: Checkout api-hitokoto repository
       uses: actions/checkout@v4
@@ -19,80 +23,85 @@ jobs:
 
     - name: Setup Git
       run: |
-        git config --global user.name 'github-actions[bot]'
-        git config --global user.email 'github-actions[bot]@users.noreply.github.com'
+        git config user.name 'github-actions[bot]'
+        git config user.email 'github-actions[bot]@users.noreply.github.com'
 
-    - name: Clone sentences-bundle repository
-      run: |
-        git clone https://github.com/hitokoto-osc/sentences-bundle.git temp-sentences-bundle
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: '20'
 
-    - name: Check for changes and sync
+    # 上游仓库体积很大，浅克隆即可拿到最新 sentences 与 HEAD 信息。
+    - name: Clone sentences-bundle repository (shallow)
       run: |
-        # 检查 sentences-bundle 仓库中是否存在 sentences 文件夹
+        git clone --depth 1 https://github.com/hitokoto-osc/sentences-bundle.git temp-sentences-bundle
+
+    - name: Sync sentences and rebuild data
+      id: sync
+      run: |
+        set -euo pipefail
+
         if [ ! -d "temp-sentences-bundle/sentences" ]; then
-          echo "sentences folder not found in sentences-bundle repository"
+          echo "::error::上游仓库中找不到 sentences 文件夹"
           exit 1
         fi
-        
-        # 创建 sentences 文件夹（如果不存在）
+
         mkdir -p sentences
-        
-        # 比较两个文件夹的内容
-        if ! diff -r sentences/ temp-sentences-bundle/sentences/ > /dev/null 2>&1; then
-          echo "Changes detected in sentences folder"
-          
-          # 备份当前的 sentences 文件夹
-          if [ -d "sentences" ]; then
-            rm -rf sentences.backup 2>/dev/null || true
-            cp -r sentences sentences.backup
-          fi
-          
-          # 删除当前的 sentences 文件夹内容
-          rm -rf sentences/*
-          
-          # 复制新的内容
-          cp -r temp-sentences-bundle/sentences/* sentences/
-          
-          # 检查是否有文件变更
-          if git diff --quiet sentences/; then
-            echo "No actual file changes detected after sync"
-          else
-            echo "Files have been updated"
-            
-            # 获取最新的 commit hash 和信息
-            cd temp-sentences-bundle
-            LATEST_COMMIT=$(git rev-parse HEAD)
-            LATEST_COMMIT_MSG=$(git log -1 --pretty=format:"%s")
-            cd ..
-            
-            # 添加变更并提交
-            git add sentences/
-            git commit -m "chore: sync sentences from sentences-bundle
-            
-            Latest commit: ${LATEST_COMMIT}
-            Commit message: ${LATEST_COMMIT_MSG}
-            
-            Auto-synced by GitHub Actions"
-            
-            # 推送变更
-            git push
-            
-            echo "Successfully synced sentences folder"
-          fi
-        else
-          echo "No changes detected in sentences folder"
+
+        # 同步上游 sentences/*.json 到本地（含删除上游已移除的文件）。
+        # --exclude='*' 会保留 sentences 目录里其它非 json 文件（如 .gitkeep）。
+        rsync -a --delete --include='*.json' --exclude='*' \
+          temp-sentences-bundle/sentences/ sentences/
+
+        # 上游最新提交信息（用 -C 在 clone 目录内执行，避免 cd 影响后续步骤）。
+        LATEST_COMMIT=$(git -C temp-sentences-bundle rev-parse HEAD)
+        LATEST_COMMIT_MSG=$(git -C temp-sentences-bundle log -1 --pretty=format:"%s")
+
+        # 源数据没有变化则无需重建。
+        if git diff --quiet -- sentences/; then
+          echo "changed=false" >> "$GITHUB_OUTPUT"
+          echo "sentences/ 与上游一致，无需同步。"
+          exit 0
         fi
+
+        echo "changed=true" >> "$GITHUB_OUTPUT"
+        echo "检测到上游更新：${LATEST_COMMIT} ${LATEST_COMMIT_MSG}"
+
+        # 关键：源数据变更后重新生成产物 data/sentences.js。
+        # 中国名言名句合集（c=cn）在 API 运行时过滤，源数据与产物均保留全量，
+        # 因此重建不会覆盖 apanzinc 的中文优化。
+        npm run build
+
+        git add -- sentences/ data/sentences.js
+
+        # 若重建后产物与源数据都没有净变化，跳过空提交。
+        if git diff --cached --quiet; then
+          echo "changed=false" >> "$GITHUB_OUTPUT"
+          echo "重建后无净变化，跳过提交。"
+          exit 0
+        fi
+
+        git commit -m "chore: sync sentences from sentences-bundle
+
+        Upstream commit: ${LATEST_COMMIT}
+        Upstream message: ${LATEST_COMMIT_MSG}
+
+        Rebuilt data/sentences.js via npm run build.
+        Auto-synced by GitHub Actions"
+        echo "已提交更新后的 sentences/ 与重建的 data/sentences.js。"
+
+    - name: Push changes
+      if: steps.sync.outputs.changed == 'true'
+      run: git push
 
     - name: Cleanup
+      if: always()
       run: |
         rm -rf temp-sentences-bundle
-        rm -rf sentences.backup 2>/dev/null || true
 
     - name: Summary
+      if: always()
       run: |
-        echo "Sync process completed at $(date)"
-        if [ -f "sentences/.gitkeep" ] || [ "$(ls -A sentences/ 2>/dev/null)" ]; then
-          echo "Current sentences folder contains: $(ls -la sentences/ | wc -l) items"
-        else
-          echo "Sentences folder is empty or doesn't exist"
-        fi
+        echo "同步流程结束时间：$(date)"
+        echo "sentences/ 文件数：$(find sentences -maxdepth 1 -name '*.json' 2>/dev/null | wc -l)"
+        echo "产物 data/sentences.js 大小：$(wc -c < data/sentences.js 2>/dev/null || echo 0) 字节"
